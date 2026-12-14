@@ -3,10 +3,18 @@
 //!
 //! The playlist is a fixed grid of nominal [`SEGMENT_SECS`] segments, so it can
 //! be written from the file's duration alone. Segments come from one long-lived
-//! ffmpeg "job" per file that copies the video, re-encodes audio to AAC (the
-//! only codec every browser decodes) and cuts at the first keyframe after each
-//! grid point. A request far from what the running job is producing (a seek)
-//! replaces that job with one started at the requested segment.
+//! ffmpeg "job" per file that re-encodes audio to AAC (the only codec every
+//! browser decodes) and cuts at the first keyframe after each grid point. A
+//! request far from what the running job is producing (a seek) replaces that
+//! job with one started at the requested segment.
+//!
+//! Video is copied when that is safe, and otherwise transcoded to 8-bit H.264
+//! with a keyframe forced at every grid point. Copying is only safe for 8-bit
+//! H.264 (HEVC/10-bit won't decode in most browsers, and iOS rejects HEVC in
+//! MPEG-TS) whose keyframes are at most [`SEGMENT_SECS`] apart: when a longer
+//! GOP swallows two grid points, ffmpeg makes one cut for both, every later
+//! segment number lands one slot late on the timeline, and players skip and
+//! stall. See [`Probe::copy_video`].
 //!
 //! Segments from different jobs are never mixed: ffmpeg's cut points depend
 //! slightly on where a job started, so stitching two jobs together could leave
@@ -55,6 +63,10 @@ const JOB_IDLE: Duration = Duration::from_mins(10);
 /// A session (cached duration plus job) unused this long is dropped.
 const SESSION_IDLE: Duration = Duration::from_hours(1);
 const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+/// How much of the start of a file is scanned for keyframe spacing. Reading
+/// every packet of a large file off a spinning disk takes tens of seconds, so
+/// only a sample is checked; encoders use one GOP setting for a whole file.
+const KEYFRAME_SAMPLE_SECS: u32 = 60;
 
 pub struct Streamer {
     root: PathBuf,
@@ -64,6 +76,8 @@ pub struct Streamer {
 struct Session {
     dir: PathBuf,
     duration: f64,
+    /// Whether jobs may copy the video stream; see [`Probe::copy_video`].
+    copy_video: bool,
     last_access: Instant,
     next_job_id: u64,
     job: Option<Job>,
@@ -135,7 +149,14 @@ impl Streamer {
                 Some(JobState::Elsewhere) | None => {
                     let id = session.next_job_id;
                     session.next_job_id += 1;
-                    let job = Job::spawn(media, &session.dir, id, index, session.duration)?;
+                    let job = Job::spawn(
+                        media,
+                        &session.dir,
+                        id,
+                        index,
+                        session.duration,
+                        session.copy_video,
+                    )?;
                     if let Some(old) = session.job.replace(job) {
                         old.discard();
                     }
@@ -152,7 +173,7 @@ impl Streamer {
         }
     }
 
-    /// The session for `rel`, probing the file's duration on first use.
+    /// The session for `rel`, probing the file on first use.
     async fn session<'a>(
         &self,
         sessions: &'a mut HashMap<String, Session>,
@@ -160,13 +181,23 @@ impl Streamer {
         rel: &str,
     ) -> Result<&'a mut Session, ApiError> {
         if !sessions.contains_key(rel) {
-            let duration = probe_duration(media).await?;
+            let probe = probe(media).await?;
+            let copy_video = probe.copy_video();
+            if !copy_video {
+                tracing::info!(
+                    "Transcoding video for {rel} ({} {}, max keyframe gap {:.1}s)",
+                    probe.codec,
+                    probe.pix_fmt,
+                    probe.max_keyframe_gap
+                );
+            }
             let dir = self.root.join(format!("{:x}", path_hash(rel)));
             sessions.insert(
                 rel.to_owned(),
                 Session {
                     dir,
-                    duration,
+                    duration: probe.duration,
+                    copy_video,
                     last_access: Instant::now(),
                     next_job_id: 0,
                     job: None,
@@ -196,6 +227,7 @@ impl Job {
         id: u64,
         start: usize,
         duration: f64,
+        copy_video: bool,
     ) -> Result<Self, ApiError> {
         let dir = session_dir.join(id.to_string());
         std::fs::create_dir_all(&dir)
@@ -212,15 +244,28 @@ impl Job {
             let _ = write!(cuts, "{}", segment_start(n));
         }
 
-        let mut child = Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        command
             .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-            // Input seek: lands on the keyframe at or before the cut. The
-            // overlap with the previous segment is harmless.
+            // Input seek. Copying lands on the keyframe at or before the cut
+            // (the overlap with the previous segment is harmless); transcoding
+            // decodes up to the cut and starts exactly there.
             .args(["-ss", &segment_start(start).to_string()])
             .arg("-i")
             .arg(media)
-            .args(["-copyts", "-map", "0:v:0", "-map", "0:a:0?"])
-            .args(["-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+            .args(["-copyts", "-map", "0:v:0", "-map", "0:a:0?"]);
+        if copy_video {
+            command.args(["-c:v", "copy"]);
+        } else {
+            // A keyframe at every grid point makes each cut land exactly on
+            // it, so segment N always covers the playlist's N-th slot.
+            command
+                .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
+                .args(["-pix_fmt", "yuv420p", "-profile:v", "high"])
+                .args(["-force_key_frames", &cuts]);
+        }
+        let mut child = command
+            .args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
             .args(["-f", "segment", "-segment_format", "mpegts"])
             .args(["-segment_times", &cuts])
             .args(["-segment_start_number", &start.to_string()])
@@ -440,27 +485,115 @@ fn encode_query_value(value: &str) -> String {
     out
 }
 
-async fn probe_duration(media: &Path) -> Result<f64, ApiError> {
+/// What a job needs to know about a file before streaming it.
+struct Probe {
+    duration: f64,
+    codec: String,
+    pix_fmt: String,
+    /// Largest gap between consecutive keyframes in the sampled opening.
+    max_keyframe_gap: f64,
+}
+
+impl Probe {
+    /// Whether the video can be copied into segments as-is: browsers have to
+    /// decode it, and keyframes have to be close enough that every grid point
+    /// gets its own cut (see the module docs).
+    fn copy_video(&self) -> bool {
+        self.codec == "h264"
+            && matches!(self.pix_fmt.as_str(), "yuv420p" | "yuvj420p")
+            && self.max_keyframe_gap <= SEGMENT_SECS
+    }
+}
+
+#[derive(Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    packets: Vec<FfprobePacket>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobePacket {
+    pts_time: Option<String>,
+    flags: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+/// Duration, first video stream's format, and keyframe spacing over the first
+/// [`KEYFRAME_SAMPLE_SECS`], in one ffprobe pass.
+async fn probe(media: &Path) -> Result<Probe, ApiError> {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration"])
-        .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-read_intervals", &format!("%+{KEYFRAME_SAMPLE_SECS}")])
+        .args([
+            "-show_entries",
+            "format=duration:stream=codec_name,pix_fmt:packet=pts_time,flags",
+        ])
+        .args(["-of", "json"])
         .arg(media)
         .output()
         .await
         .map_err(|err| ApiError::Internal(format!("spawning ffprobe: {err}")))?;
 
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<f64>()
-        .ok()
+    let fail = |what: &str| {
+        ApiError::Internal(format!(
+            "ffprobe found no {what} for {}: {}",
+            media.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    };
+
+    let parsed: FfprobeOutput =
+        serde_json::from_slice(&output.stdout).map_err(|_| fail("readable output"))?;
+
+    let duration = parsed
+        .format
+        .and_then(|f| f.duration)
+        .and_then(|d| d.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0)
-        .ok_or_else(|| {
-            ApiError::Internal(format!(
-                "ffprobe found no duration for {}: {}",
-                media.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        })
+        .ok_or_else(|| fail("duration"))?;
+
+    let stream = parsed
+        .streams
+        .into_iter()
+        .next()
+        .ok_or_else(|| fail("video stream"))?;
+
+    let keyframes = parsed.packets.iter().filter_map(|packet| {
+        let is_key = packet.flags.as_deref()?.contains('K');
+        is_key.then(|| packet.pts_time.as_deref()?.parse::<f64>().ok())?
+    });
+
+    Ok(Probe {
+        duration,
+        codec: stream.codec_name.unwrap_or_default(),
+        pix_fmt: stream.pix_fmt.unwrap_or_default(),
+        max_keyframe_gap: max_gap(keyframes),
+    })
+}
+
+/// Largest distance between neighbouring values. Fewer than two keyframes in
+/// the sample means the GOP is longer than the sample, so the gap is infinite.
+fn max_gap(times: impl Iterator<Item = f64>) -> f64 {
+    let mut times: Vec<f64> = times.filter(|t| t.is_finite()).collect();
+    times.sort_by(f64::total_cmp);
+    times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .reduce(f64::max)
+        .unwrap_or(f64::INFINITY)
 }
 
 /// Resolve a client-supplied path under the media root, refusing anything
@@ -583,6 +716,36 @@ mod tests {
         assert!(playlist.contains("#EXTINF:1.500,\nsegment.ts?path=Movies%2FA%20B.mkv&index=2"));
         assert!(!playlist.contains("index=3"));
         assert!(playlist.ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    fn probed(codec: &str, pix_fmt: &str, max_keyframe_gap: f64) -> Probe {
+        Probe {
+            duration: 100.0,
+            codec: codec.to_owned(),
+            pix_fmt: pix_fmt.to_owned(),
+            max_keyframe_gap,
+        }
+    }
+
+    #[test]
+    fn copies_only_browser_safe_h264_with_short_gops() {
+        assert!(probed("h264", "yuv420p", 4.0).copy_video());
+        assert!(probed("h264", "yuv420p", SEGMENT_SECS).copy_video());
+        // x265 release: wrong codec and a ~10s GOP.
+        assert!(!probed("hevc", "yuv420p10le", 10.4).copy_video());
+        assert!(!probed("hevc", "yuv420p", 2.0).copy_video());
+        // Hi10P H.264 doesn't decode in browsers either.
+        assert!(!probed("h264", "yuv420p10le", 2.0).copy_video());
+        // GOP longer than a segment would shift segment numbers.
+        assert!(!probed("h264", "yuv420p", 10.4).copy_video());
+    }
+
+    #[test]
+    fn max_gap_handles_unsorted_and_sparse_keyframes() {
+        let gap = max_gap([9.125, 0.0, 19.542, 29.958].into_iter());
+        assert!((gap - 10.417).abs() < 1e-9);
+        assert!(max_gap([0.0].into_iter()).is_infinite());
+        assert!(max_gap(std::iter::empty()).is_infinite());
     }
 
     #[test]
